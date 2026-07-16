@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# generated artifacts (Phase 1)
+*.pkl
+*.json
+!package.json
+data/
