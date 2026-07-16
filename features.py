@@ -29,8 +29,12 @@ VELOCITY_WINDOW_SECONDS = 5 * 60  # velocity_5min looks back this far
 FIRST_TXN_MINUTES_SINCE_LAST = 24 * 60.0  # 1 day
 
 
-def _is_night(hour: int) -> int:
-    """Night = 22:00-05:59, matching the window the simulator favors for fraud."""
+def is_night_hour(hour: int) -> int:
+    """Night = 22:00-05:59, matching the window the simulator favors for fraud.
+
+    Public (no leading underscore) because redis_features.py reuses it too —
+    both backends must agree on what "night" means.
+    """
     return int(hour >= 22 or hour < 6)
 
 
@@ -87,7 +91,7 @@ class FeatureStore:
             "geo_mismatch": geo_mismatch,
             "minutes_since_last": minutes_since_last,
             "hour": hour,
-            "is_night": _is_night(hour),
+            "is_night": is_night_hour(hour),
         }
 
     def update(self, txn: dict) -> None:
