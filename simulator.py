@@ -86,10 +86,17 @@ def _normal_txn(txn_id, user, ts, rng):
     )
 
 
-def _fraud_burst(txn_id_start, user, start_ts, rng):
+def _fraud_burst(txn_id_start, user, start_ts, rng, burst_gap_seconds=(20, 180)):
     """
     A burst of 3-8 rapid fraudulent transactions: new device, different city,
     inflated amount, biased towards night. Returns (list_of_txns, next_txn_id).
+
+    burst_gap_seconds controls how far apart consecutive burst transactions
+    land. The default (20, 180) keeps every burst well inside the 5-minute
+    velocity_5min window, which is why that feature is such a strong fraud
+    signal in Phases 1-3. Phase 4 passes a wider range (e.g. (400, 700)) to
+    simulate fraudsters who slowed down specifically to beat that feature —
+    that's the "drift" this phase is built to detect.
     """
     burst_len = rng.randint(3, 8)
     fraud_device = f"dev_{user.user_id}_fraud_{rng.randint(1000, 9999)}"
@@ -118,7 +125,7 @@ def _fraud_burst(txn_id_start, user, start_ts, rng):
             rng=rng,
         ))
         txn_id += 1
-        ts = ts + timedelta(seconds=rng.randint(20, 180))
+        ts = ts + timedelta(seconds=rng.randint(*burst_gap_seconds))
     return txns, txn_id
 
 
@@ -127,7 +134,10 @@ def generate_stream(
     n_days: int = 7,
     avg_txns_per_user_per_day: float = 3.0,
     fraud_burst_probability: float = 0.0007,
+    burst_gap_seconds: tuple = (20, 180),
     seed: int = 42,
+    drift_after_day: float = None,
+    drifted_burst_gap_seconds: tuple = (400, 700),
 ) -> list[dict]:
     """
     Generate a full chronological transaction stream across n_days.
@@ -135,6 +145,16 @@ def generate_stream(
     fraud_burst_probability is the chance, each time a user is about to
     transact normally, that their card gets compromised instead and we emit
     a fraud burst in place of that single normal transaction.
+
+    drift_after_day lets Phase 4 simulate fraudsters changing tactics
+    partway through the SAME stream: any burst starting on or after that
+    day uses drifted_burst_gap_seconds instead of burst_gap_seconds. This
+    keeps the same user population (spend habits, home city, devices)
+    continuous across the whole stream — only the burst timing changes.
+    (Generating two separate streams and concatenating them would silently
+    reuse user_ids like "user_0042" for two DIFFERENT synthetic people,
+    corrupting the feature store's running history at the seam — this
+    single-stream approach avoids that entirely.)
 
     Returns a list of transaction dicts sorted by ts (this is what a live
     system would see, in order, one at a time).
@@ -144,6 +164,7 @@ def generate_stream(
 
     start = datetime(2026, 1, 1, 0, 0, 0)
     end = start + timedelta(days=n_days)
+    drift_cutoff = start + timedelta(days=drift_after_day) if drift_after_day is not None else None
 
     all_txns = []
     txn_id = 0
@@ -152,7 +173,11 @@ def generate_stream(
         t = start + timedelta(seconds=rng.randint(0, 3600))
         while t < end:
             if rng.random() < fraud_burst_probability:
-                burst, txn_id = _fraud_burst(txn_id, user, t, rng)
+                gap_seconds = (drifted_burst_gap_seconds
+                                if drift_cutoff is not None and t >= drift_cutoff
+                                else burst_gap_seconds)
+                burst, txn_id = _fraud_burst(txn_id, user, t, rng,
+                                              burst_gap_seconds=gap_seconds)
                 all_txns.extend(burst)
                 # card is "blocked" after the burst — move on further out
                 t = burst[-1]["ts"] + timedelta(hours=rng.uniform(6, 48))

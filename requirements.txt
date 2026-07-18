@@ -7,3 +7,4 @@ kafka-python-ng
 fastapi
 uvicorn
 requests
+streamlit

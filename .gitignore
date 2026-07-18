@@ -4,8 +4,9 @@ __pycache__/
 venv/
 *.egg-info/
 
-# generated artifacts (Phase 1)
+# generated artifacts (Phase 1 model, Phase 4 shadow model + logs)
 *.pkl
 *.json
 !package.json
+*.csv
 data/

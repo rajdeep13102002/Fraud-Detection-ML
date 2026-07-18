@@ -72,7 +72,7 @@ own amount would inflate the running average used to score it).
   process.
 - [x] **Phase 3 — Real stream + serving.** Kafka producer/consumer, FastAPI
   scoring service, end-to-end p95 latency under 100ms.
-- [ ] **Phase 4 — Feedback loop + dashboard.** Drift detection (PSI), shadow
+- [x] **Phase 4 — Feedback loop + dashboard.** Drift detection (PSI), shadow
   mode, Streamlit dashboard, simulated drift and recovery.
 
 ## Phase 1 — how to run
@@ -216,3 +216,94 @@ sensitive to when you measure them, not just what you measure. The numbers
 in this table were captured in one session, back-to-back, specifically so
 the cross-phase comparison is apples-to-apples; don't trust a latency
 number pulled from a single cold-start run.
+
+## Phase 4 — how to run
+
+Phase 4 is about the ML feedback loop, not more infrastructure — it uses
+the in-memory `FeatureStore` from Phase 1, not Redis/Kafka, and runs
+entirely as local Python:
+
+```bash
+python3 drift.py           # PSI demo: population-wide vs fraud-conditional
+python3 shadow_mode.py     # the full drift + shadow-mode story, writes logs
+streamlit run dashboard.py # visualize what shadow_mode.py just logged
+```
+
+`shadow_mode.py` must run before `dashboard.py` — it's what produces
+`phase4_checkpoints.csv`, `phase4_scores.csv`, and `phase4_meta.json` (all
+gitignored, regenerated each run) that the dashboard reads.
+
+### The scenario
+
+One continuous simulated stream, one fixed user population throughout: 4
+days of the normal fraud pattern (fast bursts, 20-180s apart — comfortably
+inside `velocity_5min`'s 5-minute window), then 4 days where fraudsters
+adapt: bursts slow to 400-700s apart, specifically to stop tripping
+`velocity_5min`. `simulator.py`'s `generate_stream()` supports this via
+`drift_after_day` / `drifted_burst_gap_seconds` — deliberately one
+continuous stream rather than two concatenated ones, because concatenating
+two independently-seeded streams reuses `user_id`s like `user_0042` for
+two different synthetic people, corrupting the feature store's running
+history right at the seam. (This is a bug I hit and fixed while building
+this phase — see the git history / commit message for what it did to the
+numbers before the fix.)
+
+A **shadow model** is retrained on a separate, freshly-generated stream
+that also transitions from fast to slow bursts, so it has actually seen
+the new pattern. Every transaction in the live evaluation stream is scored
+by **both** models — production's decision is enforced (the number that
+would really block a transaction), the shadow model's decision is only
+logged.
+
+### Why population-wide PSI doesn't catch this drift (and what does)
+
+`drift.py`'s first result is a negative one, and it's worth keeping rather
+than hiding: computing PSI across *all* traffic shows essentially zero
+drift on every feature, including `velocity_5min`, even though the fraud
+pattern clearly changed. The reason: fraud is ~0.4% of traffic, so a shift
+confined entirely to that sliver barely moves population-wide deciles —
+99.6% of the distribution (legitimate transactions) isn't drifting at all.
+This is a real, known blind spot of PSI for rare-event problems, not a bug.
+
+The fix is **fraud-conditional PSI**: compute PSI only on transactions
+known to be fraud (requires labels, which in reality arrive late via
+confirmed chargebacks — but that delay is realistic, not a shortcut).
+Restricted to labeled fraud rows, `velocity_5min`'s PSI comes out to
+**8.08** and `minutes_since_last`'s to **7.29** (both wildly past the 0.25
+alert threshold) — a massive, correctly-detected shift, because we're no
+longer diluted by 99.6% of the data that never changed.
+
+### Results
+
+Comparing production vs. shadow model, scored on the exact same live
+stream, restricted to the drifted segment only:
+
+| | production (enforced) | shadow (logged only) |
+|---|---|---|
+| precision | 0.939 | 0.963 |
+| recall | 0.170 | 0.868 |
+
+Production's recall collapses from ~0.90 in the baseline segment to 0.17
+once bursts slow down — most of the drifted fraud simply stops looking
+like fraud to a model that has never seen a slow burst. The shadow model,
+retrained on data that includes the new pattern, holds recall at ~0.87
+throughout, with precision if anything slightly higher. `shadow_mode.py`'s
+built-in promotion check (recall improves by >5pp without precision
+dropping >5pp) recommends promoting it.
+
+The rolling checkpoint log tells the timing story clearly: recall starts
+dropping almost immediately once the drifted segment begins (txn ~13,000),
+and fraud-conditional PSI on `velocity_5min` crosses the 0.25 alert
+threshold about 3,000 transactions later (~16,000) — once enough
+confirmed-fraud examples have accumulated for PSI to be statistically
+stable. In a real system this lag is the time between "the fraud pattern
+changed" and "we have enough confirmed chargebacks to be sure it changed,"
+which is exactly the gap shadow mode is designed to survive: production
+doesn't have to wait for that confirmation to have a vetted candidate
+model ready to promote.
+
+The dashboard (`streamlit run dashboard.py`) renders all of this visually:
+rolling recall for both models with the drift point marked, PSI per
+feature over time against the alert threshold, the score distribution,
+and latency — reading the four charts top to bottom tells the same story
+end to end.

@@ -96,15 +96,19 @@ def cost_sweep(y_true: np.ndarray, probs: np.ndarray, amounts: np.ndarray):
     return best[0], results
 
 
-def main():
-    print("generating transaction stream...")
-    stream = generate_stream()
-    print(f"  {len(stream)} transactions, {sum(t['is_fraud'] for t in stream)} fraud")
-
+def train_and_save(stream: list[dict], model_path: str, threshold_path: str,
+                    train_days: int = TRAIN_DAYS):
+    """
+    The full train+evaluate+save pipeline, parameterized by which stream to
+    train on and where to save the result. main() calls this for the
+    production model; shadow_mode.py (Phase 4) calls it again on a
+    different, fresher stream to produce a shadow model — same pipeline,
+    different data, so there's exactly one place this logic can drift.
+    """
     print("building feature matrix (compute-then-update, chronological)...")
     df = build_feature_table(stream)
 
-    train_df, test_df = time_based_split(df)
+    train_df, test_df = time_based_split(df, train_days=train_days)
     print(f"  train: {len(train_df)} rows ({train_df['is_fraud'].sum()} fraud) "
           f"| test: {len(test_df)} rows ({test_df['is_fraud'].sum()} fraud)")
 
@@ -144,10 +148,20 @@ def main():
     print(f"\nchosen threshold: {best_threshold:.2f}")
     print(f"  precision: {precision:.3f}  recall: {recall:.3f}")
 
-    model.save_model(MODEL_PATH)
-    with open(THRESHOLD_PATH, "w") as f:
+    model.save_model(model_path)
+    with open(threshold_path, "w") as f:
         json.dump({"threshold": best_threshold, "feature_cols": FEATURE_COLS}, f, indent=2)
-    print(f"\nsaved model -> {MODEL_PATH}, threshold -> {THRESHOLD_PATH}")
+    print(f"\nsaved model -> {model_path}, threshold -> {threshold_path}")
+
+    return model, best_threshold
+
+
+def main():
+    print("generating transaction stream...")
+    stream = generate_stream()
+    print(f"  {len(stream)} transactions, {sum(t['is_fraud'] for t in stream)} fraud")
+
+    train_and_save(stream, MODEL_PATH, THRESHOLD_PATH)
 
 
 def load_model_and_threshold():
