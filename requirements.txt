@@ -3,3 +3,7 @@ pandas
 scikit-learn
 xgboost
 redis
+kafka-python-ng
+fastapi
+uvicorn
+requests

@@ -150,5 +150,15 @@ def main():
     print(f"\nsaved model -> {MODEL_PATH}, threshold -> {THRESHOLD_PATH}")
 
 
+def load_model_and_threshold():
+    """Shared by stream_demo.py, app.py, and consumer.py so all three agree
+    on which model/threshold/feature order to use."""
+    model = xgb.XGBClassifier()
+    model.load_model(MODEL_PATH)
+    with open(THRESHOLD_PATH) as f:
+        cfg = json.load(f)
+    return model, cfg["threshold"], cfg["feature_cols"]
+
+
 if __name__ == "__main__":
     main()

@@ -70,7 +70,7 @@ own amount would inflate the running average used to score it).
 - [x] **Phase 2 — Real feature store.** Move `FeatureStore` state into Redis
   behind the same interface; measure the latency cost of moving state out of
   process.
-- [ ] **Phase 3 — Real stream + serving.** Kafka producer/consumer, FastAPI
+- [x] **Phase 3 — Real stream + serving.** Kafka producer/consumer, FastAPI
   scoring service, end-to-end p95 latency under 100ms.
 - [ ] **Phase 4 — Feedback loop + dashboard.** Drift detection (PSI), shadow
   mode, Streamlit dashboard, simulated drift and recovery.
@@ -149,3 +149,70 @@ memory, and `update` makes 1 pipelined round trip instead of a few
 dict/deque writes. Both stay far under the 100ms SLA here, but this is the
 real, measurable cost of moving state out of process — the number to watch
 once Phase 3 adds a network hop for the scoring request itself.
+
+## Phase 3 — how to run
+
+Four processes talk to each other over the network for this phase: Kafka,
+Redis, the FastAPI scoring service, and the consumer. Start them in this
+order, each in its own terminal:
+
+```bash
+docker compose up -d                              # Kafka + ZooKeeper + Redis
+
+uvicorn app:app --host 127.0.0.1 --port 8000       # scoring service (terminal 2)
+
+python3 producer.py --rate 3000 --seed 123         # publishes the stream (terminal 3)
+
+python3 consumer.py                                # reads it, scores it (terminal 4)
+
+docker compose down                                # stop everything when done
+```
+
+`producer.py` publishes the same seeded stream `stream_demo.py` replays,
+keyed by `user_id` so each user's transactions stay in order within a Kafka
+partition (feature computation depends on seeing a user's own history in
+order). `consumer.py` reads the topic, computes features via
+`RedisFeatureStore`, POSTs them to `app.py`'s `/score` endpoint, and folds
+the transaction into feature state — the same compute-then-update ordering
+as every earlier phase, just spread across four processes instead of one.
+
+`app.py` is the piece that's actually new: a FastAPI service that loads the
+trained model **once** at startup and holds it in memory, exposing
+`POST /score` (features in, probability + decision out). This is what
+"serving" means in a real system — Phases 1/2 faked it with a plain
+function call in the same process.
+
+### Phase 3 results
+
+Same seeded stream (seed=123, 21,645 transactions), same model, same
+threshold, run back-to-back in the same warmed-up environment so all three
+phases are directly comparable:
+
+| | memory (Phase 1) | redis (Phase 2) | kafka+redis+fastapi (Phase 3) |
+|---|---|---|---|
+| scoring latency p50 | 2.56ms | 4.43ms | 7.52ms |
+| scoring latency p95 | 3.19ms | 5.77ms | 8.84ms |
+| update latency p50 | 0.012ms | 0.94ms | 1.27ms |
+| update latency p95 | 0.017ms | 1.38ms | 1.56ms |
+| precision / recall | 0.923 / 0.960 | 0.923 / 0.960 | 0.923 / 0.960 |
+
+("scoring latency" in Phase 3 = Redis feature lookup + the HTTP round trip
+to `app.py` — the part a live request actually blocks on, same definition
+used in Phases 1/2.)
+
+Precision/recall hold exactly steady across all three phases — the feature
+math and model haven't changed, only how many network hops it takes to
+produce a decision. Each phase adds real, measurable latency (memory →
+redis → redis+HTTP roughly doubles p50 each step), but the total is still
+under 9ms at p95, an order of magnitude inside the 100ms SLA. No tuning was
+needed to hit the SLA here; the budget has enormous headroom left for
+Phase 4's drift checks and dashboard to consume without endangering it.
+
+**A methodology note worth keeping**: an earlier, separate measurement of
+the Redis backend (right after a cold Docker restart) showed p95 latency
+of 13ms — noticeably worse than the 5.77ms shown above from the same code,
+same stream, run again in a warmed-up environment. Latency numbers are
+sensitive to when you measure them, not just what you measure. The numbers
+in this table were captured in one session, back-to-back, specifically so
+the cross-phase comparison is apples-to-apples; don't trust a latency
+number pulled from a single cold-start run.

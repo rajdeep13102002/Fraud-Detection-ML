@@ -15,27 +15,17 @@ this line is unchanged, only which store gets constructed differs.
 """
 
 import argparse
-import json
 import time
 
 import numpy as np
 import pandas as pd
-import xgboost as xgb
 from sklearn.metrics import precision_score, recall_score
 
 from simulator import generate_stream
-from train_model import MODEL_PATH, THRESHOLD_PATH
+from train_model import load_model_and_threshold
 
 DEMO_SEED = 123           # different from training's default seed (42)
 CHECKPOINT_EVERY = 2000   # print running metrics every N transactions
-
-
-def load_model_and_threshold():
-    model = xgb.XGBClassifier()
-    model.load_model(MODEL_PATH)
-    with open(THRESHOLD_PATH) as f:
-        cfg = json.load(f)
-    return model, cfg["threshold"], cfg["feature_cols"]
 
 
 def make_store(backend: str):
